@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from time import monotonic
 
 import ultralytics
 from ultralytics import YOLO
+from transform_data import DEFAULT_OUTPUT
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -14,7 +16,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--data",
         type=Path,
-        default=Path("datasets/MOT17_yolo/mot17.yaml"),
+        default=DEFAULT_OUTPUT / "mot17.yaml",
         help="Path to dataset yaml.",
     )
     parser.add_argument(
@@ -24,6 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="YOLO model checkpoint or config.",
     )
     parser.add_argument("--epochs", type=int, default=100, help="Training epochs.")
+    parser.add_argument("--max-minutes", type=int, help="Stop training at a batch boundary after this many minutes.")
     parser.add_argument("--imgsz", type=int, default=640, help="Input image size.")
     parser.add_argument("--batch", type=int, default=16, help="Batch size.")
     parser.add_argument(
@@ -47,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--name",
         type=str,
-        default="mot17_baseline",
+        default="mot17_v2_baseline",
         help="Run name under the project directory.",
     )
     parser.add_argument(
@@ -99,19 +102,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Resume from the latest checkpoint in the run directory.",
+        help="Continue incomplete training from the last.pt specified by --model.",
     )
     parser.add_argument(
         "--single-cls",
-        action="store_true",
-        default=True,
-        help="Train as a single-class detector.",
-    )
-    parser.add_argument(
-        "--no-single-cls",
-        dest="single_cls",
-        action="store_false",
-        help="Disable single-class mode.",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Collapse classes into a generic class. MOT17 already has one named class.",
     )
     parser.add_argument(
         "--val",
@@ -124,6 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    started = monotonic()
     repo_root = Path(__file__).resolve().parent
     data_path = args.data.resolve()
     ultralytics_path = Path(ultralytics.__file__).resolve()
@@ -139,6 +137,18 @@ def main() -> None:
     print(f"Using ultralytics from: {ultralytics_path}")
 
     model = YOLO(args.model)
+    if args.max_minutes is not None:
+        if args.max_minutes <= 0:
+            raise ValueError("--max-minutes must be positive")
+
+        def stop_if_due(trainer):
+            if monotonic() - started >= 60 * args.max_minutes:
+                print("Time budget reached. Validating and saving the current model.")
+                trainer.stop = True
+
+        model.add_callback("on_train_batch_end", stop_if_due)
+    if args.resume and (not model.ckpt or model.ckpt.get("epoch", -1) < 0 or model.ckpt.get("optimizer") is None):
+        raise ValueError("--resume requires --model path/to/an/incomplete/run/weights/last.pt")
     train_kwargs = {
         "data": str(data_path),
         "epochs": args.epochs,
@@ -146,7 +156,7 @@ def main() -> None:
         "batch": args.batch,
         "workers": args.workers,
         "device": args.device,
-        "project": str(args.project),
+        "project": str(args.project.resolve()),
         "name": args.name,
         "patience": args.patience,
         "close_mosaic": args.close_mosaic,
@@ -173,11 +183,11 @@ def main() -> None:
     for key, value in train_kwargs.items():
         print(f"  {key}: {value}")
 
-    results = model.train(**train_kwargs)
+    model.train(**train_kwargs)
 
     print("\nTraining finished.")
-    print(f"Best checkpoint: {results.save_dir / 'weights' / 'best.pt'}")
-    print(f"Last checkpoint: {results.save_dir / 'weights' / 'last.pt'}")
+    print(f"Best checkpoint: {model.trainer.best}")
+    print(f"Last checkpoint: {model.trainer.last}")
 
 
 if __name__ == "__main__":

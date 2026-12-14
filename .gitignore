@@ -21,6 +21,7 @@ datasets/
 
 # Model weights and exported artifacts
 *.pt
+*.pth
 *.onnx
 *.engine
 *.torchscript

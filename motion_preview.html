@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Temporal YOLO · Pedestrian position forecast</title>
+<style>
+*{box-sizing:border-box}body{background:#111821;color:#f4f7fa;margin:0;font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1450px;margin:auto;padding:24px 4%}small{color:#87d6d1;letter-spacing:2px;font-weight:600}
+h1{font-size:clamp(22px,3vw,32px);margin:5px 0 15px}nav,footer,section{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+button{font:inherit;padding:7px 14px;border:1px solid #53626e;color:#e0ebf2;background:#1c2834;border-radius:7px;cursor:pointer}
+button[aria-pressed=true]{background:#e2edf1;color:#152432}label{cursor:pointer;white-space:nowrap}input{accent-color:#52dec8}
+section{margin-left:auto}output{font-variant-numeric:tabular-nums;color:#b5c6d4}
+figure{position:relative;margin:16px 0;overflow:hidden;border-radius:8px;background:#0a0f15}
+img{display:block;width:100%}svg{position:absolute;inset:0;width:100%;height:100%}
+footer{color:#afbecc}.current{color:#42f5e3}.forecast{color:#ffcc53}p{margin:0}
+</style>
+<main>
+<small>TEMPORAL YOLO  /  MOT17</small>
+<h1>Pedestrian position forecast · <span id="time"></span></h1>
+<nav><button id="now" aria-pressed="true">Current frame</button><button id="later" aria-pressed="false">Actual future frame</button>
+<section><label class="current"><input id="showNow" type="checkbox" checked> Current detections</label>
+<label class="forecast"><input id="showFuture" type="checkbox" checked> Forecasts</label>
+<output id="count"></output></section></nav>
+<figure><img id="scene" alt="Pedestrians in the selected video frame"><svg id="boxes" xmlns="http://www.w3.org/2000/svg"></svg></figure>
+<footer><p id="caption"></p><p>Forecast boxes keep the current width and height.</p></footer>
+</main>
+<script>
+const data=__RESULT__, current="__CURRENT__", reference="__REFERENCE__";
+const el=id=>document.getElementById(id);
+el("time").textContent="About "+data.horizon+" s ahead";
+el("count").textContent=data.detections.length+(data.detections.length===1?" pedestrian":" pedestrians");
+el("boxes").setAttribute("viewBox",[0,0,data.width,data.height].join(" "));
+el("later").hidden=!reference;
+function rect([x,y,r,b],color,dash){
+  return '<rect x="'+x+'" y="'+y+'" width="'+(r-x)+'" height="'+(b-y)+'" stroke="'+color+'" stroke-width="3" stroke-dasharray="'+dash+'" fill="none"/>';
+}
+function draw(){
+  const a=el("showNow").checked,b=el("showFuture").checked;
+  el("boxes").innerHTML=data.detections.map(d=>{
+    const p=d.current_xyxy,q=d.future_xyxy;
+    const x=(p[0]+p[2])/2,y=(p[1]+p[3])/2,u=(q[0]+q[2])/2,v=(q[1]+q[3])/2;
+    let s=a?rect(p,"#42f5e3","none"):"";
+    if(b)s+=rect(q,"#ffcc53","10 5")+'<circle cx="'+u+'" cy="'+v+'" r="5" fill="#ffcc53"/>';
+    if(a&&b)s+='<line x1="'+x+'" y1="'+y+'" x2="'+u+'" y2="'+v+'" stroke="#ffcc53" stroke-width="3"/>';
+    return s;
+  }).join("");
+}
+function toggle(later){
+  el("scene").src=later?reference:current;
+  el("now").setAttribute("aria-pressed",!later);
+  el("later").setAttribute("aria-pressed",later);
+  el("caption").textContent=later?"The later frame is for comparison only. The forecast uses the three earlier frames.":"The model uses two earlier frames and the current frame.";
+  el("showNow").checked=!later;
+  draw();
+}
+el("now").onclick=()=>toggle(false);el("later").onclick=()=>toggle(true);
+el("showNow").onchange=el("showFuture").onchange=draw;
+toggle(false);
+</script>
+</html>

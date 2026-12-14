@@ -4,7 +4,7 @@ param(
     [int]$Epochs = 100,
     [int]$Batch = 16,
     [int]$Imgsz = 640,
-    [string]$Name = "mot17_baseline"
+    [string]$Name = "mot17_v2_baseline"
 )
 
 $ErrorActionPreference = "Stop"
