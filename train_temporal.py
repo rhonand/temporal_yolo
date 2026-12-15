@@ -1,7 +1,9 @@
 """Fine-tune a YOLO11 detector on matching three-frame windows or controls."""
 import argparse
 import csv
+import hashlib
 import json
+import math
 from pathlib import Path
 from time import perf_counter
 
@@ -14,6 +16,44 @@ from temporal_model import TemporalYOLO
 from motion_metrics import MotionMetrics, decode_motion
 from transform_data import DEFAULT_OUTPUT
 from ultralytics.models.yolo.detect.val import DetectionValidator
+
+
+def freeze_for_motion(model, checkpoint=None):
+    """Keep the newly constructed motion head and restore only the fixed feature path."""
+    if checkpoint is not None:
+        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        fixed = {k: v for k, v in state.items() if not k.startswith("motion.")}
+        # Strict loading catches missing fusion weights and incompatible detectors.
+        fresh = {k: v for k, v in model.state_dict().items() if k.startswith("motion.")}
+        model.load_state_dict({**fixed, **fresh}, strict=True)
+    model.detector.requires_grad_(False)
+    model.fusion.requires_grad_(False)
+    model.eval()
+
+
+class MotionStopper:
+    """Select the lowest validation center error and count consecutive misses."""
+
+    def __init__(self, patience):
+        self.patience = patience
+        self.best = math.inf
+        self.best_epoch = 0
+        self.misses = 0
+
+    def update(self, epoch, error):
+        if error is None or not math.isfinite(error):
+            if self.patience:
+                raise ValueError("Motion early stopping requires a finite error on matched validation targets")
+            return False
+        if error < self.best:
+            self.best, self.best_epoch, self.misses = error, epoch, 0
+            return True
+        self.misses += 1
+        return False
+
+    @property
+    def stopped(self):
+        return self.patience > 0 and self.misses >= self.patience
 
 
 def loader(args, split):
@@ -91,19 +131,72 @@ def restore_eval_settings(args):
         raise ValueError("The trained motion head has a fixed forecast horizon")
 
 
+def preflight(model, train_batches, val_batches, args):
+    """Read-only timing sample and validation. Never construct an optimizer or update BatchNorm."""
+    model.eval()
+    params = tuple(model.motion.parameters())
+    if {id(p) for p in model.parameters() if p.requires_grad} != {id(p) for p in params}:
+        raise RuntimeError("Unexpected trainable parameters outside the motion head")
+    initial = {k: t.detach().cpu().clone() for k, t in model.state_dict().items()}
+    count = min(100, len(train_batches))
+    if not count:
+        raise ValueError("No training windows")
+    warmup = min(5, count - 1)
+    has_gradient = False
+    for i, batch in enumerate(train_batches):
+        if i == warmup:
+            start = perf_counter()
+        frames = prepare(batch, args.device)
+        predictions = model(frames, args.mode)
+        if torch.count_nonzero(predictions[1]).item():
+            raise RuntimeError("Fresh motion predictions should be zero")
+        _, loss = model.loss(predictions, batch)
+        gradients = torch.autograd.grad(loss, params)
+        norm = torch.stack([g.norm() for g in gradients]).norm().item()
+        if not math.isfinite(norm):
+            raise RuntimeError("Motion gradients are not finite")
+        has_gradient |= norm > 0
+        if i + 1 == count:
+            break
+    per_step = (perf_counter() - start) / (count - warmup)
+    if not has_gradient:
+        raise RuntimeError("No motion gradient reached the new head")
+    start = perf_counter()
+    metrics = validate(model, val_batches, args, args.mode)
+    val_seconds = perf_counter() - start
+    if not metrics["motion/all/matches"] or metrics["motion/all/forecast_px"] != metrics["motion/all/static_px"]:
+        raise RuntimeError("Initial forecast and stationary reference must agree")
+    for name, tensor in model.state_dict().items():
+        if not torch.equal(initial[name], tensor.cpu()):
+            raise RuntimeError(f"Preflight changed {name}")
+    result = dict(optimizer_steps=0, unchanged_state=True, nonzero_motion_gradient=has_gradient,
+                  trainable_parameters=sum(p.numel() for p in params),
+                  train_windows=len(train_batches.dataset), validation_windows=len(val_batches.dataset),
+                  sampled_batches=count, warmup_batches=warmup, seconds_per_sampled_batch=per_step,
+                  validation_seconds=val_seconds, estimated_seconds_without_optimizer=per_step * len(train_batches) + val_seconds,
+                  validation=metrics)
+    report = json.dumps(result, indent=2, allow_nan=False)
+    (args.output / "preflight.json").write_text(report, encoding="utf-8")
+    print(report)
+
+
 def run(args):
     torch.manual_seed(args.seed)
     cv2.setNumThreads(0)
-    model = TemporalYOLO(args.weights, motion=args.motion).to(args.device)
+    model = TemporalYOLO(args.weights, motion=args.motion)
+    if args.motion_only:
+        if args.frozen_checkpoint:
+            args.frozen_sha256 = hashlib.sha256(args.frozen_checkpoint.read_bytes()).hexdigest()
+        freeze_for_motion(model, args.frozen_checkpoint)
+    model.to(args.device)
     val_batches = loader(args, "val")
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "args.json").write_text(json.dumps(vars(args), default=str, indent=2), encoding="utf-8")
     if args.evaluate:
         return evaluate_order(model, val_batches, args)
     train_batches = loader(args, "train")
-    if args.motion_only:
-        model.detector.requires_grad_(False)
-        model.fusion.requires_grad_(False)
+    if args.preflight:
+        return preflight(model, train_batches, val_batches, args)
     groups = []
     if not args.motion_only:
         groups.append({"params": [p for m in (model.detector, model.fusion)
@@ -112,12 +205,15 @@ def run(args):
         groups.append({"params": model.motion.parameters(), "lr": args.motion_lr or args.lr})
     optimizer = torch.optim.AdamW(groups, lr=args.lr, weight_decay=0.0005)
     best = -1
-    best_motion = float("inf")
+    stopper = MotionStopper(args.motion_patience)
     for epoch in range(1, args.epochs + 1):
         started = perf_counter()
-        model.train()
         if args.motion_only:
-            model.detector.eval()
+            # validate() puts the entire model in eval mode after each epoch.
+            model.eval()
+            model.motion.train()
+        else:
+            model.train()
         total = motion_total = 0.0
         for step, batch in enumerate(train_batches, start=1):
             frames = prepare(batch, args.device)
@@ -142,9 +238,10 @@ def run(args):
         if args.motion:
             row["train_motion_loss"] = motion_total / len(train_batches.dataset)
             error = metrics["motion/all/forecast_px"]
-            if error is not None and error < best_motion:
-                best_motion = error
+            if stopper.update(epoch, error):
                 torch.save(model.state_dict(), args.output / "best_motion.pth")
+            if args.motion_patience:
+                row.update(best_motion_epoch=stopper.best_epoch, epochs_without_improvement=stopper.misses)
         print(row, flush=True)
         with (args.output / "results.csv").open("a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=row.keys())
@@ -155,6 +252,10 @@ def run(args):
         if metrics["metrics/mAP50-95(B)"] > best:
             best = metrics["metrics/mAP50-95(B)"]
             torch.save(model.state_dict(), args.output / "best.pth")
+        if stopper.stopped:
+            print(f"Motion early stopping after epoch {epoch}. Best epoch {stopper.best_epoch}, "
+                  f"validation center error {stopper.best:.3f} px.", flush=True)
+            break
 
 
 if __name__ == "__main__":
@@ -171,6 +272,12 @@ if __name__ == "__main__":
     p.add_argument("--horizon", type=float, help="Forecast horizon in seconds (default: 0.5)")
     p.add_argument("--motion", action="store_true", help="Predict future center offsets alongside detections")
     p.add_argument("--motion-only", action="store_true", help="Freeze detection and train only the motion head")
+    p.add_argument("--frozen-checkpoint", type=Path,
+                   help="Restore a temporal detector and fusion from a .pth file, keeping a fresh motion head")
+    p.add_argument("--motion-patience", type=int, default=0,
+                   help="Stop after N consecutive validation epochs without lower forecast error (0 disables)")
+    p.add_argument("--preflight", action="store_true",
+                   help="Check frozen weights, gradients and validation without performing any optimizer steps")
     p.add_argument("--motion-weight", type=float, default=1.0)
     p.add_argument("--flow-reference", action="store_true",
                    help="Evaluate real chronological optical flow on the same current detections")
@@ -184,6 +291,10 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--limit", type=int, default=0, help="Use at most N clips per split for a quick test.")
     args = p.parse_args()
+    if (args.frozen_checkpoint or args.preflight) and (not args.motion_only or args.evaluate):
+        p.error("--frozen-checkpoint and --preflight require --motion-only without --evaluate")
+    if args.motion_patience < 0 or (args.motion_patience and (not args.motion_only or args.evaluate)):
+        p.error("Use nonnegative --motion-patience for motion-only training with a fixed detector")
     restore_eval_settings(args)
     if args.horizon is None:
         args.horizon = 0.5

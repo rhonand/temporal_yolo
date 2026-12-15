@@ -21,17 +21,22 @@ if (Test-Path -LiteralPath $yaml) {
     $epochs = [int]$Matches[1]
     $seconds = [double]$latest.time
 } else {
-    $epochs = (Get-Content -LiteralPath (Join-Path $Run 'args.json') -Raw | ConvertFrom-Json).epochs
+    $config = Get-Content -LiteralPath (Join-Path $Run 'args.json') -Raw | ConvertFrom-Json
+    $epochs = $config.epochs
     $seconds = if ($rows[0].PSObject.Properties.Name -contains 'seconds') {
         ($rows | Measure-Object -Property seconds -Sum).Sum
     } else { $null }
 }
 $average = $remaining = $null
+$motionBest = $null
+if ($latest.PSObject.Properties.Name -contains 'best_motion_epoch') {
+    $motionBest = $rows | Where-Object { [int]$_.epoch -eq [int]$latest.best_motion_epoch } | Select-Object -First 1
+}
 if ($null -ne $seconds) {
     $average = [math]::Round($seconds / $rows.Count, 1)
     $remaining = [math]::Round(($epochs - [int]$latest.epoch) * $seconds / $rows.Count / 60, 1)
 }
-[PSCustomObject]@{
+$status = [PSCustomObject]@{
     Run = $Run
     LastRecord = (Get-Item -LiteralPath $csv).LastWriteTime
     CompletedEpochs = [int]$latest.epoch
@@ -42,3 +47,15 @@ if ($null -ne $seconds) {
     SecondsPerEpoch = $average
     MinutesToPlannedEpochs = $remaining
 }
+if ($motionBest) {
+    $stopped = [int]$config.motion_patience -gt 0 -and [int]$latest.epochs_without_improvement -ge [int]$config.motion_patience
+    if ($stopped) { $status.MinutesToPlannedEpochs = 0 }
+    $status | Add-Member -NotePropertyMembers @{
+        BestMotionEpoch = [int]$motionBest.epoch
+        BestCenterErrorPx = [double]$motionBest.'motion/all/forecast_px'
+        LastMatchedTargets = [int]$latest.'motion/all/matches'
+        EpochsWithoutImprovement = [int]$latest.epochs_without_improvement
+        MotionEarlyStop = $stopped
+    }
+}
+$status

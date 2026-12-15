@@ -80,6 +80,8 @@ Use `--evaluate` to compare input orders with fixed weights. Remove `--limit` to
 
 ## Train and evaluate the motion head
 
+For the follow-up experiment that freezes the epoch 87 detector and its learned temporal fusion, see the [stage two runbook](STAGE2.md). The launcher defaults to a read-only model check. Training requires the explicit `-Train` switch.
+
 The two runs below use the same current frames. Their three inputs span approximately 0.4 and 0.2 seconds respectively.
 
 ```powershell
